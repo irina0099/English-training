@@ -1,6 +1,7 @@
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { detectArticles, type TextRun } from './detect';
 import { charBoxes, pageGlyphs } from './glyphs';
+import { closeDoc as closeInPdfium, pdfiumGlyphs } from './pdfium';
 import { findMap } from './maps';
 import type { Issue, MagPage } from './types';
 
@@ -128,6 +129,7 @@ async function step<T>(name: string, run: () => Promise<T>): Promise<T> {
 
 /** Lets pdf.js free a document: its fonts and pictures take a lot of iPhone's memory. */
 async function closeDoc(key: string): Promise<void> {
+  void closeInPdfium(key);
   const p = docs.get(key);
   if (!p) return;
   docs.delete(key);
@@ -340,18 +342,34 @@ export async function drawPage(page: PDFPageProxy, width: number): Promise<Blob 
  * The invisible words over the page picture, placed by pdf.js's own text layer, then each word
  * moved onto its printed letters (see `placeWords`).
  */
-async function buildTextLayer(m: PdfJs, page: PDFPageProxy, viewport: ReturnType<PDFPageProxy['getViewport']>, el: HTMLElement) {
+async function buildTextLayer(m: PdfJs, page: PDFPageProxy, viewport: ReturnType<PDFPageProxy['getViewport']>, el: HTMLElement, key?: string) {
   const content = await page.getTextContent();
   el.classList.add('textLayer');
   const layer = new m.TextLayer({ textContentSource: content, container: el, viewport });
-  // Where every letter is printed, worked out while pdf.js lays its text out.
-  const glyphs = pageGlyphs(page, viewport, m.OPS, m.AnnotationMode.DISABLE).catch(() => null);
+  // Where every letter is printed, found while pdf.js lays its text out: by PDFium, around each
+  // letter as printed. Without it (it couldn't load, or ran out of memory on the phone), by
+  // following the page's drawing instructions in pdf.js (see glyphs.ts), from each letter's
+  // start to the start of the next.
+  const toViewport = (x: number, y: number) => viewport.convertToViewportPoint(x, y);
+  const printed = key ? pdfiumGlyphs(key, () => fileBytes(key), page.pageNumber - 1, toViewport).catch(() => null) : Promise.resolve(null);
+  const drawn = () => pageGlyphs(page, viewport, m.OPS, m.AnnotationMode.DISABLE).catch(() => null);
   await layer.render();
   const runs = content.items.filter((i) => 'str' in i && i.str !== '') as { str: string; width: number; transform: number[] }[];
   const spans = [...el.querySelectorAll<HTMLElement>('span:not(.markedContent)')].filter((s) => s.textContent);
   markLineWidths(spans, runs, (viewport.rawDims as { pageWidth: number }).pageWidth);
-  const found = await glyphs;
-  if (found && spans.length === runs.length) charBoxes(runs, found).forEach((b, i) => b && letters.set(spans[i], b));
+  if (spans.length === runs.length) {
+    const found = await printed;
+    let boxes = found?.length ? charBoxes(runs, found) : runs.map(() => null);
+    // Lines PDFium's letters couldn't be matched to: from pdf.js's.
+    if (boxes.some((b, i) => !b && runs[i].str.trim())) {
+      const other = await drawn();
+      if (other) {
+        const second = charBoxes(runs, other);
+        boxes = boxes.map((b, i) => b ?? second[i]);
+      }
+    }
+    boxes.forEach((b, i) => b && letters.set(spans[i], b));
+  }
   // Line ends come out as <br>: give the page's text a space there, so the last word of
   // a line and the first word of the next don't run together. It sits in a span of no size
   // (pdf.js's spans start at font size 0), so a highlight over a line end draws nothing there.
@@ -490,10 +508,10 @@ export function fitLineWidths(layer: HTMLElement) {
 }
 
 /** A text layer for one page, sized by the `--total-scale-factor` of the element it goes into. */
-export async function makeTextLayer(page: PDFPageProxy, scale: number): Promise<HTMLElement> {
+export async function makeTextLayer(page: PDFPageProxy, scale: number, key?: string): Promise<HTMLElement> {
   const m = await pdfjs();
   const el = document.createElement('div');
   el.className = 'pdf-text';
-  await buildTextLayer(m, page, page.getViewport({ scale }), el);
+  await buildTextLayer(m, page, page.getViewport({ scale }), el, key);
   return el;
 }

@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@embedpdf/pdfium": "^2.15.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
     "preact": "^10.29.8"

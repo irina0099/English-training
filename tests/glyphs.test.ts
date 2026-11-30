@@ -1,6 +1,7 @@
 import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { charBoxes, pageGlyphs } from '../src/reading/glyphs';
+import { closeDoc, pdfiumGlyphs, usePdfium } from '../src/reading/pdfium';
 
 // A page whose letters are placed with everything that moves them (letter and word spacing,
 // stretch, kerning in TJ, a scaled page matrix), and where each one should end up.
@@ -14,9 +15,11 @@ async function pdfjs() {
 
 const SIZE = 12;
 
-async function makePdf() {
+async function makePdf(origin = [0, 0]) {
   const doc = await PDFDocument.create();
   const page = doc.addPage([400, 300]);
+  // A page whose corner isn't at 0, 0, as in some magazines: both engines must agree on it.
+  page.setMediaBox(origin[0], origin[1], 400, 300);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   page.node.setFontDictionary(PDFName.of('F1'), font.ref);
   // Raw content, so every text operator can be used.
@@ -88,5 +91,42 @@ describe('letters on the page', () => {
     const [fine, other] = charBoxes([{ str: 'fine' }, { str: 'xyz' }], glyphs);
     expect([...fine!]).toEqual([0, 5, 5, 10, 10, 16, 16, 22]);
     expect(other).toBeNull();
+  });
+});
+
+describe('letters by PDFium', () => {
+  it('finds each letter around its ink, where pdf.js puts the same letter', async () => {
+    usePdfium(async () => {
+      const { init } = await import('@embedpdf/pdfium');
+      // In Node it reads its wasm file itself.
+      const m = await init({});
+      m.PDFiumExt_Init();
+      return m;
+    });
+    const m = await pdfjs();
+    const { bytes } = await makePdf([30, 40]);
+    const doc = await m.getDocument({ data: bytes.slice(), useWorkerFetch: false }).promise;
+    const page = await doc.getPage(1);
+    const viewport = page.getViewport({ scale: 2 });
+    const drawn = await pageGlyphs(page as never, viewport, m.OPS as unknown as Record<string, number>, m.AnnotationMode.DISABLE);
+    const printed = await pdfiumGlyphs('t', async () => bytes.slice().buffer, 0, (x, y) => viewport.convertToViewportPoint(x, y));
+    // The same letters, each one's ink inside the width the font gives it (and close to its edges).
+    const letters = printed.filter((g) => g.ch.trim());
+    expect(letters.map((g) => g.ch).join('')).toBe(drawn.filter((g) => g.ch.trim()).map((g) => g.ch).join(''));
+    const advances = drawn.filter((g) => g.ch.trim());
+    letters.forEach((g, i) => {
+      const a = advances[i];
+      const w = a.x1 - a.x0;
+      expect(g.x1).toBeGreaterThan(g.x0);
+      expect(g.x0).toBeGreaterThan(a.x0 - w * 0.1);
+      expect(g.x1).toBeLessThan(a.x1 + w * 0.1);
+      expect(Math.abs(g.y0 - a.y0)).toBeLessThan(0.5);
+    });
+    // Matched to the text layer's lines, word edges come from PDFium's letters.
+    const content = await page.getTextContent();
+    const items = content.items.filter((i) => 'str' in i && i.str !== '') as { str: string }[];
+    expect(charBoxes(items, printed).every(Boolean)).toBe(true);
+    await closeDoc();
+    await doc.loadingTask.destroy();
   });
 });

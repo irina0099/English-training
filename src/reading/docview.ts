@@ -246,7 +246,7 @@ export class DocView {
   /** The invisible text over a page, so words can be selected. */
   ensureText(s: Slot): Promise<void> {
     s.textPromise ??= (async () => {
-      const text = await makeTextLayer(s.page, TEXT_WIDTH / s.w);
+      const text = await makeTextLayer(s.page, TEXT_WIDTH / s.w, this.key);
       if (!this.alive || s.textPromise === null) return;
       text.style.setProperty('--total-scale-factor', String(TEXT_WIDTH / s.w));
       // pdf.js sizes the layer with variables only its own viewer defines: set the size here.
