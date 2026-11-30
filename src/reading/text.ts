@@ -85,29 +85,6 @@ export function snapToWords(text: string, start: number, end: number): { start: 
   return { start: s, end: e };
 }
 
-let snapTimer = 0;
-
-/**
- * Once the page's selection has rested for a moment, moves it onto whole words, so its handles
- * and what is highlighted run from a word's edge to a word's edge.
- */
-export function snapSelectionSoon(idx: TextIndex, start: number, end: number) {
-  clearTimeout(snapTimer);
-  const to = snapToWords(idx.text, start, end);
-  if (to.start === start && to.end === end) return;
-  snapTimer = window.setTimeout(() => {
-    const sel = window.getSelection();
-    const r = rangeFor(idx, to.start, to.end);
-    if (!sel || !sel.rangeCount || !r || !idx.root.isConnected) return;
-    const cur = sel.getRangeAt(0);
-    // Only the selection it was worked out for: not one the reader has changed since.
-    const here = rangeFor(idx, start, end);
-    if (!here || cur.compareBoundaryPoints(Range.START_TO_START, here) !== 0 || cur.compareBoundaryPoints(Range.END_TO_END, here) !== 0) return;
-    sel.removeAllRanges();
-    sel.addRange(r);
-  }, 350);
-}
-
 export function rangeFor(idx: TextIndex, start: number, end: number): Range | null {
   const a = idx.nodes.find((n) => start >= n.start && start < n.end);
   const b = idx.nodes.find((n) => end > n.start && end <= n.end);

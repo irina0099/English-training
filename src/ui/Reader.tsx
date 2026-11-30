@@ -3,7 +3,7 @@ import { saveCustomWord, WORDS_FULL } from '../engine/store';
 import { createCustomWord, sameWord } from '../engine/words';
 import { define, findKnown, googleTranslateUrl, lemmaCandidates, translations, type Definition } from '../reading/lookup';
 import { getIssue, getReading, markRead, notesOf, setLast, subscribeReading, updateNotes } from '../reading/store';
-import { boxesFor, indexText, offsetAt, sentenceAround, snapSelectionSoon, snapToWords, wordAt, type Box, type TextIndex } from '../reading/text';
+import { boxesFor, indexText, offsetAt, sentenceAround, snapToWords, wordAt, type Box, type TextIndex } from '../reading/text';
 import { PAGE_WIDTH, type Highlight, type HighlightColor, type PageNotes, type Stroke, type TextNote, type Tool } from '../reading/types';
 import { speak } from '../tts';
 import type { VocabItem } from '../types';
@@ -274,8 +274,7 @@ export function Reader({ issueId, pageId, focus, onClose }: { issueId: string; p
       const from = a.start + r.startOffset;
       const to = b.start + r.endOffset;
       if (to > from) {
-        // Whole words, on the screen too once the selection rests.
-        snapSelectionSoon(ix, from, to);
+        // Whole words for Highlight and Add to Words (iPhone's own selection is left as it is).
         clearTimeout(collapseTimer.current);
         setSel({ ...snapToWords(ix.text, from, to), native: true });
       }

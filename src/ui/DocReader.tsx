@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { DocView, packAt, UNITS, unpackAt } from '../reading/docview';
 import { deleteFile } from '../reading/pdf';
 import { getIssue, markPageRead, markRead, notesOf, removeIssue, seenPages, setLast, setPlace, subscribeReading, updateNotes, type Place } from '../reading/store';
-import { rangeFor, sentenceAround, snapSelectionSoon, snapToWords, wordAt, type TextIndex } from '../reading/text';
+import { rangeFor, sentenceAround, snapToWords, wordAt, type TextIndex } from '../reading/text';
 import type { Highlight, HighlightColor, Issue, PageNotes, Stroke, TextNote, Tool } from '../reading/types';
 import { speak } from '../tts';
 import { Modal } from './common';
@@ -284,8 +284,8 @@ export function DocReader({ issueId, pageId, focus, at, onClose }: { issueId: st
       // A selection running onto the next page stops at the end of this one.
       const to = b ? b.start + r.endOffset : idx.text.length;
       if (to <= from) return;
-      // Whole words, on the screen too once the selection rests.
-      if (b) snapSelectionSoon(idx, from, to);
+      // Whole words for Highlight and Add to Words. iPhone's own selection is left as it is:
+      // changing it from here made it vanish, with its handles and menu.
       const { start, end } = snapToWords(idx.text, from, to);
       const onPage = rangeFor(idx, start, end);
       clearTimeout(collapseTimer.current);
