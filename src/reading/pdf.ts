@@ -399,16 +399,22 @@ function markLineWidths(spans: HTMLElement[], runs: { width: number; transform: 
 }
 
 /**
- * Puts every word exactly over its printed letters: the line is cut into words and the spaces
- * between them, each placed where its first letter starts and stretched to end where its last
- * letter ends. So a word's selection or highlight runs from its first letter's edge to its last
- * one's, whatever the stand-in font and however far the page is zoomed (the layer is only scaled).
- * Returns the lines placed this way.
+ * Puts every word exactly over its printed letters. The line stays one run of text, as pdf.js
+ * makes it (iPhone finds the word under a long press from the line's text: with each word placed
+ * on its own, it took half a sentence), cut into words and the spaces between them, each made as
+ * wide as it is in print by spacing its letters: a word from its first letter's left edge to its
+ * last letter's right edge, a space up to the next word. So a word's selection or highlight runs
+ * from edge to edge, whatever the stand-in font and however far the page is zoomed (the layer is
+ * only scaled). Returns the lines placed this way.
  */
 function placeWords(layer: HTMLElement, k: number): Set<HTMLElement> {
   const placed = new Set<HTMLElement>();
-  /** `width` null: the piece keeps its own width; `before`: it ends where it is placed. */
-  const parts: { el: HTMLElement; width: number | null; before?: boolean }[] = [];
+  /**
+   * The width each piece must have, or null to keep its own (a space at the line's end); for a
+   * word, where it must start from the line's start, and the space before it.
+   */
+  type Part = { el: HTMLElement; width: number | null; chars: number; line: HTMLElement; at?: number; gap?: number };
+  const parts: Part[] = [];
   for (const span of layer.querySelectorAll<HTMLElement>('span')) {
     const at = letters.get(span);
     const text = span.textContent ?? '';
@@ -420,36 +426,52 @@ function placeWords(layer: HTMLElement, k: number): Set<HTMLElement> {
       return { text: t[0], space, x0: space ? NaN : at[first * 2], x1: space ? NaN : at[last * 2 + 1] };
     });
     const words = tokens.filter((t) => !t.space);
-    if (!words.length || words.some((w) => isNaN(w.x0) || isNaN(w.x1))) continue;
-    // A space runs from the word before it to the word after it.
-    tokens.forEach((t, i) => {
-      if (!t.space) return;
-      t.x0 = tokens[i - 1]?.x1 ?? NaN;
-      t.x1 = tokens[i + 1]?.x0 ?? NaN;
-    });
+    if (!words.length || words.some((w) => isNaN(w.x0) || isNaN(w.x1) || w.x1 < w.x0)) continue;
     const left = words[0].x0;
     span.textContent = '';
     span.style.left = `${left}px`;
     span.style.setProperty('--scale-x', '1');
     span.style.wordSpacing = '';
-    for (const t of tokens) {
+    tokens.forEach((t, i) => {
       const el = document.createElement('span');
       el.className = 'seg';
       el.textContent = t.text;
-      // A space at either end of the line keeps its own width, next to its word.
-      const before = isNaN(t.x0);
-      el.style.left = `${(before ? t.x1 : t.x0) - left}px`;
       span.appendChild(el);
-      parts.push({ el, width: before || isNaN(t.x1) ? null : Math.max(0, t.x1 - t.x0), before });
-    }
+      // A space runs from the word before it to the word after it; one before the first word
+      // takes no room, so the line starts at that word; one after the last keeps its width.
+      const width = !t.space ? t.x1 - t.x0 : i === 0 ? 0 : i === tokens.length - 1 ? null : Math.max(0, tokens[i + 1].x0 - tokens[i - 1].x1);
+      parts.push({ el, width, chars: [...t.text].length, line: span, ...(!t.space ? { at: t.x0 - left, gap: i > 0 ? parts.length - 1 : undefined } : {}) });
+    });
     placed.add(span);
   }
   // All measurements, then all changes: one layout for the whole page.
   const natural = parts.map((p) => p.el.getBoundingClientRect().width / k);
+  const spacing = (p: Part, width: number, i: number) => {
+    // Letter spacing follows every letter, the last one too: the piece ends where the next begins.
+    if (p.chars) p.el.style.letterSpacing = `${((width - natural[i]) / p.chars).toFixed(4)}px`;
+  };
+  parts.forEach((p, i) => p.width !== null && spacing(p, p.width, i));
+  // Widths come out rounded a little, and along a line the rounding adds up: where each word
+  // really starts is measured, and the space before it takes up the difference.
+  const lineLeft = new Map([...placed].map((l) => [l, l.getBoundingClientRect().left]));
+  const off = parts.map((p) => (p.at === undefined ? 0 : (p.el.getBoundingClientRect().left - lineLeft.get(p.line)!) / k - p.at));
+  // Moving a space moves every word after it on the line: each space takes up only what the
+  // word after it is off by more than the word before it.
+  let line: HTMLElement | null = null;
+  let before = 0;
   parts.forEach((p, i) => {
-    const n = natural[i];
-    if (p.before) p.el.style.left = `${parseFloat(p.el.style.left) - n}px`;
-    else if (p.width !== null && n > 0) p.el.style.transform = `scaleX(${p.width / n})`;
+    if (p.at === undefined) return;
+    if (p.line !== line) {
+      line = p.line;
+      before = 0;
+    }
+    const drift = off[i] - before;
+    before = off[i];
+    const gap = p.gap === undefined ? null : parts[p.gap];
+    if (gap && gap.width !== null && Math.abs(drift) > 0.01) {
+      gap.width = Math.max(0, gap.width - drift);
+      spacing(gap, gap.width, p.gap!);
+    }
   });
   return placed;
 }

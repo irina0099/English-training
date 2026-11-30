@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { DocView, packAt, UNITS, unpackAt } from '../reading/docview';
 import { deleteFile } from '../reading/pdf';
 import { getIssue, markPageRead, markRead, notesOf, removeIssue, seenPages, setLast, setPlace, subscribeReading, updateNotes, type Place } from '../reading/store';
-import { rangeFor, sentenceAround, wordAt, type TextIndex } from '../reading/text';
+import { rangeFor, sentenceAround, snapSelectionSoon, snapToWords, wordAt, type TextIndex } from '../reading/text';
 import type { Highlight, HighlightColor, Issue, PageNotes, Stroke, TextNote, Tool } from '../reading/types';
 import { speak } from '../tts';
 import { Modal } from './common';
@@ -280,10 +280,13 @@ export function DocReader({ issueId, pageId, focus, at, onClose }: { issueId: st
       const a = idx.nodes.find((n) => n.node === r.startContainer);
       if (!a) return;
       const b = idx.nodes.find((n) => n.node === r.endContainer);
-      const start = a.start + r.startOffset;
+      const from = a.start + r.startOffset;
       // A selection running onto the next page stops at the end of this one.
-      const end = b ? b.start + r.endOffset : idx.text.length;
-      if (end <= start) return;
+      const to = b ? b.start + r.endOffset : idx.text.length;
+      if (to <= from) return;
+      // Whole words, on the screen too once the selection rests.
+      if (b) snapSelectionSoon(idx, from, to);
+      const { start, end } = snapToWords(idx.text, from, to);
       const onPage = rangeFor(idx, start, end);
       clearTimeout(collapseTimer.current);
       setHlSel(null);

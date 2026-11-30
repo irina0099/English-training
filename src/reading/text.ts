@@ -66,6 +66,48 @@ export function wordAt(idx: TextIndex, offset: number): { start: number; end: nu
   return e > s ? { start: s, end: e } : null;
 }
 
+/**
+ * A selection made of whole words: an end inside a word is moved to that word's edge, and spaces
+ * at either end are left out. iPhone moves a selection's handles letter by letter.
+ */
+export function snapToWords(text: string, start: number, end: number): { start: number; end: number } {
+  const isWord = (c: string | undefined) => WORD_CHAR.test(c ?? '');
+  let s = start;
+  let e = end;
+  while (s < e && /\s/.test(text[s])) s++;
+  while (e > s && /\s/.test(text[e - 1])) e--;
+  if (e <= s) return { start, end };
+  if (isWord(text[s])) while (s > 0 && isWord(text[s - 1])) s--;
+  if (isWord(text[e - 1])) while (e < text.length && isWord(text[e])) e++;
+  // Quotes and dashes around the words aren't part of them.
+  while (s < e && /['’-]/.test(text[s]) && s < start) s++;
+  while (e > s && /['’-]/.test(text[e - 1]) && e > end) e--;
+  return { start: s, end: e };
+}
+
+let snapTimer = 0;
+
+/**
+ * Once the page's selection has rested for a moment, moves it onto whole words, so its handles
+ * and what is highlighted run from a word's edge to a word's edge.
+ */
+export function snapSelectionSoon(idx: TextIndex, start: number, end: number) {
+  clearTimeout(snapTimer);
+  const to = snapToWords(idx.text, start, end);
+  if (to.start === start && to.end === end) return;
+  snapTimer = window.setTimeout(() => {
+    const sel = window.getSelection();
+    const r = rangeFor(idx, to.start, to.end);
+    if (!sel || !sel.rangeCount || !r || !idx.root.isConnected) return;
+    const cur = sel.getRangeAt(0);
+    // Only the selection it was worked out for: not one the reader has changed since.
+    const here = rangeFor(idx, start, end);
+    if (!here || cur.compareBoundaryPoints(Range.START_TO_START, here) !== 0 || cur.compareBoundaryPoints(Range.END_TO_END, here) !== 0) return;
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }, 350);
+}
+
 export function rangeFor(idx: TextIndex, start: number, end: number): Range | null {
   const a = idx.nodes.find((n) => start >= n.start && start < n.end);
   const b = idx.nodes.find((n) => end > n.start && end <= n.end);

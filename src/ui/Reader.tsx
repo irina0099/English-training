@@ -3,7 +3,7 @@ import { saveCustomWord, WORDS_FULL } from '../engine/store';
 import { createCustomWord, sameWord } from '../engine/words';
 import { define, findKnown, googleTranslateUrl, lemmaCandidates, translations, type Definition } from '../reading/lookup';
 import { getIssue, getReading, markRead, notesOf, setLast, subscribeReading, updateNotes } from '../reading/store';
-import { boxesFor, indexText, offsetAt, sentenceAround, wordAt, type Box, type TextIndex } from '../reading/text';
+import { boxesFor, indexText, offsetAt, sentenceAround, snapSelectionSoon, snapToWords, wordAt, type Box, type TextIndex } from '../reading/text';
 import { PAGE_WIDTH, type Highlight, type HighlightColor, type PageNotes, type Stroke, type TextNote, type Tool } from '../reading/types';
 import { speak } from '../tts';
 import type { VocabItem } from '../types';
@@ -271,11 +271,13 @@ export function Reader({ issueId, pageId, focus, onClose }: { issueId: string; p
       const a = ix.nodes.find((n) => n.node === r.startContainer);
       const b = ix.nodes.find((n) => n.node === r.endContainer);
       if (!a || !b) return;
-      const start = a.start + r.startOffset;
-      const end = b.start + r.endOffset;
-      if (end > start) {
+      const from = a.start + r.startOffset;
+      const to = b.start + r.endOffset;
+      if (to > from) {
+        // Whole words, on the screen too once the selection rests.
+        snapSelectionSoon(ix, from, to);
         clearTimeout(collapseTimer.current);
-        setSel({ start, end, native: true });
+        setSel({ ...snapToWords(ix.text, from, to), native: true });
       }
     };
     document.addEventListener('selectionchange', onChange);

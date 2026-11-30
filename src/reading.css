@@ -1113,10 +1113,11 @@ body > .modal-backdrop {
   display: contents;
 }
 
-/* A word (or the space after it) placed over its printed letters; see placeWords in pdf.ts. */
+/* A word (or the space after it) in a line placed over its printed letters; see placeWords in
+   pdf.ts. It stays in the line's text, sized by its letter spacing. */
 .pdf-text span.seg:not(.markedContent),
 .pdf-text .markedContent span.seg:not(.markedContent) {
-  top: 0;
+  position: static;
   font-size: inherit;
   transform: none;
 }
