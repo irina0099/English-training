@@ -1,5 +1,6 @@
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { detectArticles, type TextRun } from './detect';
+import { charBoxes, pageGlyphs } from './glyphs';
 import { findMap } from './maps';
 import type { Issue, MagPage } from './types';
 
@@ -336,27 +337,40 @@ export async function drawPage(page: PDFPageProxy, width: number): Promise<Blob 
 }
 
 /**
- * The invisible words over the page picture, placed by pdf.js's own text layer: it measures the
- * fonts it falls back to, so the selection sits on the printed words.
+ * The invisible words over the page picture, placed by pdf.js's own text layer, then each word
+ * moved onto its printed letters (see `placeWords`).
  */
 async function buildTextLayer(m: PdfJs, page: PDFPageProxy, viewport: ReturnType<PDFPageProxy['getViewport']>, el: HTMLElement) {
   const content = await page.getTextContent();
   el.classList.add('textLayer');
   const layer = new m.TextLayer({ textContentSource: content, container: el, viewport });
+  // Where every letter is printed, worked out while pdf.js lays its text out.
+  const glyphs = pageGlyphs(page, viewport, m.OPS, m.AnnotationMode.DISABLE).catch(() => null);
   await layer.render();
-  markLineWidths(el, content.items, (viewport.rawDims as { pageWidth: number }).pageWidth);
+  const runs = content.items.filter((i) => 'str' in i && i.str !== '') as { str: string; width: number; transform: number[] }[];
+  const spans = [...el.querySelectorAll<HTMLElement>('span:not(.markedContent)')].filter((s) => s.textContent);
+  markLineWidths(spans, runs, (viewport.rawDims as { pageWidth: number }).pageWidth);
+  const found = await glyphs;
+  if (found && spans.length === runs.length) charBoxes(runs, found).forEach((b, i) => b && letters.set(spans[i], b));
   // Line ends come out as <br>: give the page's text a space there, so the last word of
-  // a line and the first word of the next don't run together.
-  for (const br of el.querySelectorAll('br')) br.before(document.createTextNode(' '));
+  // a line and the first word of the next don't run together. It sits in a span of no size
+  // (pdf.js's spans start at font size 0), so a highlight over a line end draws nothing there.
+  for (const br of el.querySelectorAll('br')) {
+    const gap = document.createElement('span');
+    gap.className = 'eol';
+    gap.textContent = ' ';
+    br.before(gap);
+  }
 }
+
+/** Each character's start and end on the printed line, for the lines whose letters were all found. */
+const letters = new WeakMap<HTMLElement, Float64Array>();
 
 /**
  * Notes on each line of the text layer how wide the printed line is, as a share of the page,
  * so `fitLineWidths` can make the line exactly that wide once it is on the page.
  */
-function markLineWidths(el: HTMLElement, items: Awaited<ReturnType<PDFPageProxy['getTextContent']>>['items'], pageWidth: number) {
-  const runs = items.filter((i) => 'str' in i && i.str !== '') as { width: number; transform: number[] }[];
-  const spans = [...el.querySelectorAll<HTMLElement>('span:not(.markedContent)')].filter((s) => s.textContent);
+function markLineWidths(spans: HTMLElement[], runs: { width: number; transform: number[] }[], pageWidth: number) {
   if (spans.length !== runs.length || !pageWidth) return;
   spans.forEach((span, i) => {
     const { width, transform } = runs[i];
@@ -367,6 +381,62 @@ function markLineWidths(el: HTMLElement, items: Awaited<ReturnType<PDFPageProxy[
 }
 
 /**
+ * Puts every word exactly over its printed letters: the line is cut into words and the spaces
+ * between them, each placed where its first letter starts and stretched to end where its last
+ * letter ends. So a word's selection or highlight runs from its first letter's edge to its last
+ * one's, whatever the stand-in font and however far the page is zoomed (the layer is only scaled).
+ * Returns the lines placed this way.
+ */
+function placeWords(layer: HTMLElement, k: number): Set<HTMLElement> {
+  const placed = new Set<HTMLElement>();
+  /** `width` null: the piece keeps its own width; `before`: it ends where it is placed. */
+  const parts: { el: HTMLElement; width: number | null; before?: boolean }[] = [];
+  for (const span of layer.querySelectorAll<HTMLElement>('span')) {
+    const at = letters.get(span);
+    const text = span.textContent ?? '';
+    if (!at || at.length !== text.length * 2) continue;
+    const tokens = [...text.matchAll(/\s+|\S+/g)].map((t) => {
+      const first = t.index;
+      const last = first + t[0].length - 1;
+      const space = /\s/.test(t[0]);
+      return { text: t[0], space, x0: space ? NaN : at[first * 2], x1: space ? NaN : at[last * 2 + 1] };
+    });
+    const words = tokens.filter((t) => !t.space);
+    if (!words.length || words.some((w) => isNaN(w.x0) || isNaN(w.x1))) continue;
+    // A space runs from the word before it to the word after it.
+    tokens.forEach((t, i) => {
+      if (!t.space) return;
+      t.x0 = tokens[i - 1]?.x1 ?? NaN;
+      t.x1 = tokens[i + 1]?.x0 ?? NaN;
+    });
+    const left = words[0].x0;
+    span.textContent = '';
+    span.style.left = `${left}px`;
+    span.style.setProperty('--scale-x', '1');
+    span.style.wordSpacing = '';
+    for (const t of tokens) {
+      const el = document.createElement('span');
+      el.className = 'seg';
+      el.textContent = t.text;
+      // A space at either end of the line keeps its own width, next to its word.
+      const before = isNaN(t.x0);
+      el.style.left = `${(before ? t.x1 : t.x0) - left}px`;
+      span.appendChild(el);
+      parts.push({ el, width: before || isNaN(t.x1) ? null : Math.max(0, t.x1 - t.x0), before });
+    }
+    placed.add(span);
+  }
+  // All measurements, then all changes: one layout for the whole page.
+  const natural = parts.map((p) => p.el.getBoundingClientRect().width / k);
+  parts.forEach((p, i) => {
+    const n = natural[i];
+    if (p.before) p.el.style.left = `${parseFloat(p.el.style.left) - n}px`;
+    else if (p.width !== null && n > 0) p.el.style.transform = `scaleX(${p.width / n})`;
+  });
+  return placed;
+}
+
+/**
  * pdf.js sizes each line by measuring it on a canvas, and the page's own text rendering comes out
  * a little different, so lines ended off the printed ones and the words inside drifted with them
  * (highlights and selections sat beside the words). Once the layer is on the page, each line is
@@ -374,6 +444,7 @@ function markLineWidths(el: HTMLElement, items: Awaited<ReturnType<PDFPageProxy[
  * - letters are stretched by one factor per font and size (headlines and body text differ):
  *   the stand-in font's difference from the magazine's, from its tightest lines;
  * - what's left goes into the spaces, as in justified text, where the gaps between words widen.
+ * Lines whose letters were all found are placed word by word instead (see placeWords).
  * The layer keeps one size and is only scaled when zooming (see DocView), so this runs once.
  */
 export function fitLineWidths(layer: HTMLElement) {
@@ -382,7 +453,8 @@ export function fitLineWidths(layer: HTMLElement) {
   const total = Number(layer.style.getPropertyValue('--total-scale-factor'));
   if (!own || !shown || !total) return;
   const k = shown / own;
-  const spans = [...layer.querySelectorAll<HTMLElement>('span[data-w]')];
+  const placed = placeWords(layer, k);
+  const spans = [...layer.querySelectorAll<HTMLElement>('span[data-w]')].filter((s) => !placed.has(s));
   // All changes, then all measurements, then all changes: one layout instead of one per line.
   for (const span of spans) span.style.wordSpacing = '';
   const lines = spans.map((span) => {

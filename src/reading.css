@@ -1055,6 +1055,15 @@ body > .modal-backdrop {
   color: #8e8e93;
 }
 
+/* The part of a zoomed page on screen, drawn sharp over the page's picture (see DocView.sharpen). */
+.pdf-detail {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .pdf-img {
   position: absolute;
   inset: 0;
@@ -1102,6 +1111,14 @@ body > .modal-backdrop {
 
 .pdf-text .markedContent {
   display: contents;
+}
+
+/* A word (or the space after it) placed over its printed letters; see placeWords in pdf.ts. */
+.pdf-text span.seg:not(.markedContent),
+.pdf-text .markedContent span.seg:not(.markedContent) {
+  top: 0;
+  font-size: inherit;
+  transform: none;
 }
 
 .pdf-text ::selection {

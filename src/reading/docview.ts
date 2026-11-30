@@ -1,4 +1,4 @@
-import type { PDFPageProxy } from 'pdfjs-dist';
+import type { PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { drawPage, fitLineWidths, makeTextLayer, openDoc } from './pdf';
 import { indexText, type TextIndex } from './text';
 
@@ -6,7 +6,10 @@ import { indexText, type TextIndex } from './text';
 // - scrolling is the browser's own (smooth, with momentum), not moved by script;
 // - zoom changes the page width; while fingers pinch, the column is only stretched on
 //   screen, and when they let go the pages are laid out again at the new size;
-// - only pages near the screen get their picture and text; the rest are empty boxes.
+// - only pages near the screen get their picture and text; the rest are empty boxes;
+// - a page's picture is drawn for the page at its normal size; zoomed in, the part of the page
+//   on screen is drawn again, sharp, over it (see `sharpen`), as PDF viewers do. Redrawing whole
+//   pages at four times the size took seconds on iPhone, and the page stayed blurry meanwhile.
 
 /** Pages are measured in these units across, whatever the zoom (Markup and notes use them). */
 export const UNITS = 600;
@@ -21,6 +24,19 @@ export const MAX_ZOOM = 4;
 const TEXT_WIDTH = 1000;
 /** Safari's limit for one canvas is about 16.7 million pixels. */
 const MAX_PIXELS = 16_000_000;
+/** The sharp part of a zoomed page: enough for the screen and some around it, and quick to draw. */
+const DETAIL_PIXELS = 8_000_000;
+
+/** The sharp drawing of the part of a page on screen, and where it is, in page widths and heights. */
+interface Detail {
+  canvas: HTMLCanvasElement;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Pixels across the whole page it was drawn for. */
+  scale: number;
+}
 
 interface Slot {
   el: HTMLElement;
@@ -37,6 +53,7 @@ interface Slot {
   textIndex: TextIndex | null;
   textPromise: Promise<void> | null;
   overlay: HTMLElement;
+  detail?: Detail | null;
 }
 
 export class DocView {
@@ -45,9 +62,9 @@ export class DocView {
   private alive = true;
   private width = 390;
   private queue = false;
-  /** Until then the zoom is still changing: pictures already drawn wait to be sharpened. */
-  private settling = 0;
-  private settleTimer = 0;
+  private sharpenTimer = 0;
+  /** The sharp drawing being made, stopped when the zoom or the place on the page changes. */
+  private sharpening: { task: RenderTask; slot: Slot } | null = null;
   private raf = 0;
   private pinch: { startZoom: number; cx: number; cy: number } | null = null;
 
@@ -92,7 +109,9 @@ export class DocView {
 
   destroy() {
     this.alive = false;
-    clearTimeout(this.settleTimer);
+    clearTimeout(this.sharpenTimer);
+    this.sharpenTimer = 0;
+    this.sharpening?.task.cancel();
     this.scroller.removeEventListener('scroll', this.onScroll);
     window.removeEventListener('resize', this.onResize);
     cancelAnimationFrame(this.raf);
@@ -141,6 +160,8 @@ export class DocView {
   private onScroll = () => {
     cancelAnimationFrame(this.raf);
     this.raf = requestAnimationFrame(() => this.update());
+    // Moving around a zoomed page: draw what came on screen sharp once the page slows down.
+    if (this.zoom > 1) this.sharpenSoon(120);
   };
 
   /** The page number at a vertical position in the column. */
@@ -193,14 +214,13 @@ export class DocView {
         const top = this.scroller.scrollTop;
         const h = this.scroller.clientHeight;
         const middle = top + h / 2;
+        // The page at its normal size (zoomed in, the part on screen is drawn sharp over it).
         // Twice the page width at most: iPhone's screens are 3x, but a page drawn at 3x has
         // more than twice the pixels to draw and keep, for a difference the eye barely sees.
-        const want = Math.round(this.pageWidth * Math.min(window.devicePixelRatio || 1, 2));
-        const zooming = performance.now() < this.settling;
+        const want = Math.round(this.width * Math.min(window.devicePixelRatio || 1, 2));
         const todo = this.slots
           .filter((s) => s.top + s.height > top - h * 0.5 && s.top < top + h * 1.5)
-          // While zooming, a page keeps its picture (stretched); it's drawn sharp once zooming stops.
-          .filter((s) => !s.drawn || (!zooming && Math.abs(s.drawn - Math.min(want, cap(s))) > s.drawn * 0.15))
+          .filter((s) => !s.drawn || Math.abs(s.drawn - Math.min(want, cap(s))) > s.drawn * 0.15)
           .sort((a, b) => Math.abs(a.top + a.height / 2 - middle) - Math.abs(b.top + b.height / 2 - middle));
         const s = todo[0];
         if (!s) return;
@@ -276,7 +296,112 @@ export class DocView {
     return this.slots[pg - 1]?.textIndex ?? null;
   }
 
+  // ——— Sharp drawing of a zoomed page ———
+
+  private sharpenDue = 0;
+
+  private sharpenSoon(delay: number) {
+    const due = performance.now() + delay;
+    // A drawing already due sooner (just after a zoom) isn't put off by the scroll it caused.
+    if (this.sharpenTimer && this.sharpenDue <= due) return;
+    clearTimeout(this.sharpenTimer);
+    this.sharpenDue = due;
+    this.sharpenTimer = window.setTimeout(() => {
+      this.sharpenTimer = 0;
+      void this.sharpen();
+    }, delay);
+  }
+
+  /**
+   * Draws the part of each page on screen (and some around it) at the screen's full sharpness,
+   * straight onto a canvas over the page's picture. Only that part is drawn, so it is quick even
+   * zoomed in four times; the drawing it replaces stays until the new one is ready.
+   */
+  private async sharpen() {
+    if (!this.alive || this.pinch) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pw = this.pageWidth;
+    const scale = pw * dpr;
+    const view = this.scroller.getBoundingClientRect();
+    const wanted: { s: Slot; x: number; y: number; w: number; h: number }[] = [];
+    for (const s of this.slots) {
+      const r = s.el.getBoundingClientRect();
+      const vx0 = Math.max(r.left, view.left);
+      const vx1 = Math.min(r.right, view.right);
+      const vy0 = Math.max(r.top, view.top);
+      const vy1 = Math.min(r.bottom, view.bottom);
+      // Not on screen, not zoomed in, or the page's own picture is already as sharp as the screen.
+      if (vx1 <= vx0 || vy1 <= vy0 || this.zoom <= 1.02 || scale <= s.drawn * 1.1) {
+        this.dropDetail(s);
+        continue;
+      }
+      const d = s.detail;
+      // Already drawn at this zoom and covering what's on screen: nothing to do.
+      const fx0 = (vx0 - r.left) / r.width;
+      const fx1 = (vx1 - r.left) / r.width;
+      const fy0 = (vy0 - r.top) / r.height;
+      const fy1 = (vy1 - r.top) / r.height;
+      if (d && Math.abs(d.scale - scale) < 1 && d.x <= fx0 + 1e-4 && d.y <= fy0 + 1e-4 && d.x + d.w >= fx1 - 1e-4 && d.y + d.h >= fy1 - 1e-4) continue;
+      // What's on screen and a quarter of a screen around it, as far as the pixels allow.
+      let mx = view.width * 0.25;
+      let my = view.height * 0.25;
+      const px = (mx2: number, my2: number) => (vx1 - vx0 + 2 * mx2) * (vy1 - vy0 + 2 * my2) * dpr * dpr;
+      if (px(mx, my) > DETAIL_PIXELS) mx = my = 0;
+      const x0 = Math.max(0, (vx0 - mx - r.left) / r.width);
+      const x1 = Math.min(1, (vx1 + mx - r.left) / r.width);
+      const y0 = Math.max(0, (vy0 - my - r.top) / r.height);
+      const y1 = Math.min(1, (vy1 + my - r.top) / r.height);
+      wanted.push({ s, x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+    // The page filling most of the screen first.
+    wanted.sort((a, b) => b.w * b.h * b.s.height - a.w * a.h * a.s.height);
+    this.sharpening?.task.cancel();
+    this.sharpening = null;
+    for (const want of wanted) {
+      const { s } = want;
+      const vp = s.page.getViewport({ scale: scale / s.w });
+      const k = Math.min(1, Math.sqrt(DETAIL_PIXELS / (want.w * vp.width * want.h * vp.height)));
+      const canvas = document.createElement('canvas');
+      canvas.className = 'pdf-detail';
+      canvas.width = Math.max(1, Math.round(want.w * vp.width * k));
+      canvas.height = Math.max(1, Math.round(want.h * vp.height * k));
+      const task = s.page.render({
+        canvas,
+        viewport: vp,
+        transform: [k, 0, 0, k, -want.x * vp.width * k, -want.y * vp.height * k],
+      });
+      const mine = { task, slot: s };
+      this.sharpening = mine;
+      try {
+        await task.promise;
+      } catch {
+        // Stopped for a newer one, or out of memory: the page keeps what it had.
+        canvas.width = canvas.height = 0;
+        if (this.sharpening === mine) this.sharpening = null;
+        return;
+      }
+      if (this.sharpening !== mine || !this.alive) {
+        canvas.width = canvas.height = 0;
+        return;
+      }
+      canvas.style.cssText = `left:${want.x * 100}%;top:${want.y * 100}%;width:${want.w * 100}%;height:${want.h * 100}%`;
+      this.dropDetail(s);
+      s.el.insertBefore(canvas, s.img?.nextSibling ?? s.el.firstChild);
+      s.detail = { canvas, scale, ...want };
+    }
+    this.sharpening = null;
+  }
+
+  private dropDetail(s: Slot) {
+    if (!s.detail) return;
+    s.detail.canvas.remove();
+    // Free the canvas memory right away: iPhone has a tight limit for canvases.
+    s.detail.canvas.width = s.detail.canvas.height = 0;
+    s.detail = null;
+  }
+
   private release(s: Slot, all: boolean) {
+    this.dropDetail(s);
     if (s.img) {
       URL.revokeObjectURL(s.img.src);
       s.img.remove();
@@ -299,7 +424,7 @@ export class DocView {
   // ——— Zoom ———
 
   /** Zooms keeping the point under (clientX, clientY) in place. */
-  zoomTo(zoom: number, clientX: number, clientY: number) {
+  zoomTo(zoom: number, clientX: number, clientY: number, soon = true) {
     const z = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
     const r = this.scroller.getBoundingClientRect();
     const fx = clientX - r.left;
@@ -313,11 +438,10 @@ export class DocView {
     this.layout();
     this.scroller.scrollLeft = inX * this.pageWidth - fx;
     if (s) this.scroller.scrollTop = s.top + inY * s.height - fy;
-    // Sharper pictures are drawn once, when the zoom has stopped changing, not after every step.
-    this.settling = performance.now() + 350;
-    clearTimeout(this.settleTimer);
-    this.settleTimer = window.setTimeout(() => void this.drain(), 360);
     this.update();
+    // The part on screen is drawn sharp right away; while a trackpad or wheel is still zooming,
+    // once it pauses, so each small step doesn't start a drawing of its own.
+    this.sharpenSoon(soon ? 0 : 120);
   }
 
   private stretch(k: number, cx: number, cy: number) {
@@ -397,7 +521,7 @@ export class DocView {
       (e) => {
         if (!e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
-        this.zoomTo(this.zoom * Math.exp(-e.deltaY / 200), e.clientX, e.clientY);
+        this.zoomTo(this.zoom * Math.exp(-e.deltaY / 200), e.clientX, e.clientY, false);
       },
       { passive: false },
     );
@@ -422,10 +546,34 @@ export class DocView {
     const s = this.slots[pg - 1];
     if (!s) return [];
     const r = s.el.getBoundingClientRect();
-    return [...range.getClientRects()]
-      .filter((b) => b.width > 0.5)
+    return mergeLines([...range.getClientRects()].filter((b) => b.width > 0.5))
       .map((b) => [(b.left - r.left) / r.width, (b.top - r.top) / r.height, b.width / r.width, b.height / r.height].map((v) => Math.round(v * 10000) / 10000) as [number, number, number, number]);
   }
+}
+
+/**
+ * One box per run of text on a line. A range's boxes come word by word (each word of the text
+ * layer is placed on its own) and twice over for words it covers whole (the word's box and its
+ * text's box): drawn as they come, the see-through highlight would be darker where they overlap.
+ */
+export function mergeLines(boxes: { left: number; top: number; right: number; bottom: number }[]): DOMRectReadOnly[] {
+  const out: { left: number; top: number; right: number; bottom: number }[] = [];
+  for (const b of [...boxes].sort((p, q) => p.left - q.left)) {
+    const h = b.bottom - b.top;
+    const line = out.find((o) => {
+      const overlap = Math.min(o.bottom, b.bottom) - Math.max(o.top, b.top);
+      return overlap > Math.min(h, o.bottom - o.top) * 0.6 && b.left <= o.right + h * 0.05;
+    });
+    if (!line) out.push({ left: b.left, top: b.top, right: b.right, bottom: b.bottom });
+    else {
+      line.right = Math.max(line.right, b.right);
+      line.top = Math.min(line.top, b.top);
+      line.bottom = Math.max(line.bottom, b.bottom);
+    }
+  }
+  return out
+    .sort((p, q) => p.top - q.top || p.left - q.left)
+    .map((o) => ({ left: o.left, top: o.top, right: o.right, bottom: o.bottom, width: o.right - o.left, height: o.bottom - o.top, x: o.left, y: o.top }) as DOMRectReadOnly);
 }
 
 function cap(s: Slot): number {
